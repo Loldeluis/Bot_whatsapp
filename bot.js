@@ -1,4 +1,5 @@
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const qrcode = require('qrcode-terminal');
 const pino = require('pino');
 const cron = require('node-cron');
 const { requestConfig, requestQuickConfig, loadConfig } = require('./config');
@@ -54,8 +55,7 @@ async function connectWhatsApp(config) {
 
     const sock = makeWASocket({
         auth: state,
-        logger: pino({ level: 'silent' }),   // Silenciar logs internos de Baileys
-        printQRInTerminal: true,              // Muestra QR en la terminal automáticamente
+        logger: pino({ level: 'silent' }),
         browser: ['Bot WhatsApp', 'Chrome', '1.0.0']
     });
 
@@ -67,7 +67,8 @@ async function connectWhatsApp(config) {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
-            console.log('📸 Escanea el código QR con tu WhatsApp');
+            console.log('\n📸 Escanea el código QR con tu WhatsApp:');
+            qrcode.generate(qr, { small: true });
         }
 
         if (connection === 'open') {
