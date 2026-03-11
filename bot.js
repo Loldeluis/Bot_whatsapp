@@ -1,5 +1,5 @@
-const { Client, LocalAuth } = require('whatsapp-web.js');
-const qrcode = require('qrcode-terminal');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const pino = require('pino');
 const cron = require('node-cron');
 const { requestConfig, requestQuickConfig, loadConfig } = require('./config');
 
@@ -15,7 +15,6 @@ async function main() {
 
     let config;
     if (quickMode && existing.numero) {
-        // Modo rápido: solo pide mensaje, hora y fecha
         config = await requestQuickConfig();
     } else if (needsConfig) {
         config = await requestConfig();
@@ -42,72 +41,91 @@ async function main() {
     }
     console.log('');
 
-    // Usar LocalAuth para persistir la sesión (no pide QR cada vez)
-    const client = new Client({
-        authStrategy: new LocalAuth(),
-        puppeteer: {
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox']
-        }
+    // Conectar a WhatsApp usando Baileys (sin Chromium/Puppeteer)
+    await connectWhatsApp(config);
+}
+
+/**
+ * Conecta a WhatsApp con Baileys y programa el envío.
+ * Persiste la sesión en ./auth_info para no pedir QR cada vez.
+ */
+async function connectWhatsApp(config) {
+    const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
+
+    const sock = makeWASocket({
+        auth: state,
+        logger: pino({ level: 'silent' }),   // Silenciar logs internos de Baileys
+        printQRInTerminal: true,              // Muestra QR en la terminal automáticamente
+        browser: ['Bot WhatsApp', 'Chrome', '1.0.0']
     });
 
-    client.on('qr', qr => {
-        console.log('📸 Escanea el código QR con tu WhatsApp:');
-        qrcode.generate(qr, { small: true });
-    });
+    // Guardar credenciales cuando se actualicen
+    sock.ev.on('creds.update', saveCreds);
 
-    client.on('authenticated', () => {
-        console.log('🔐 Autenticado correctamente');
-    });
+    // Manejar conexión
+    sock.ev.on('connection.update', (update) => {
+        const { connection, lastDisconnect, qr } = update;
 
-    client.on('auth_failure', (msg) => {
-        console.error('❌ Error de autenticación:', msg);
-    });
-
-    client.on('disconnected', (reason) => {
-        console.log('🔌 Desconectado:', reason);
-        console.log('Intentando reconectar en 10 segundos...');
-        setTimeout(() => client.initialize(), 10000);
-    });
-
-    client.on('ready', () => {
-        console.log('✅ Bot conectado y listo\n');
-
-        // Construir lista de destinatarios
-        const destinatarios = [`${config.numero}@c.us`];
-        if (config.numerosExtra && config.numerosExtra.length > 0) {
-            config.numerosExtra.forEach(n => destinatarios.push(`${n}@c.us`));
+        if (qr) {
+            console.log('📸 Escanea el código QR con tu WhatsApp');
         }
 
-        // Programar envío
-        const task = cron.schedule(config.cronExpression, async () => {
-            console.log(`\n📤 [${new Date().toLocaleString()}] Enviando mensajes...`);
+        if (connection === 'open') {
+            console.log('✅ Bot conectado y listo\n');
+            programarEnvio(sock, config);
+        }
 
-            for (const numero of destinatarios) {
-                try {
-                    await client.sendMessage(numero, config.mensaje);
-                    console.log(`  ✅ Enviado a ${numero}`);
-                } catch (err) {
-                    console.error(`  ❌ Error enviando a ${numero}:`, err.message);
-                }
+        if (connection === 'close') {
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+            if (shouldReconnect) {
+                console.log('🔌 Desconectado. Reconectando en 5 segundos...');
+                setTimeout(() => connectWhatsApp(config), 5000);
+            } else {
+                console.log('❌ Sesión cerrada. Elimina la carpeta auth_info y vuelve a escanear el QR.');
+                process.exit(1);
             }
+        }
+    });
+}
 
-            // Si tenía fecha específica, detener después de enviar
-            if (config.fecha) {
-                console.log('\n✅ Mensaje con fecha específica enviado. Deteniendo bot...');
-                task.stop();
-                setTimeout(() => process.exit(0), 3000);
+/**
+ * Programa el envío de mensajes con cron.
+ */
+function programarEnvio(sock, config) {
+    // Construir lista de destinatarios (formato Baileys: numero@s.whatsapp.net)
+    const destinatarios = [`${config.numero}@s.whatsapp.net`];
+    if (config.numerosExtra && config.numerosExtra.length > 0) {
+        config.numerosExtra.forEach(n => destinatarios.push(`${n}@s.whatsapp.net`));
+    }
+
+    // Programar envío
+    const task = cron.schedule(config.cronExpression, async () => {
+        console.log(`\n📤 [${new Date().toLocaleString()}] Enviando mensajes...`);
+
+        for (const numero of destinatarios) {
+            try {
+                await sock.sendMessage(numero, { text: config.mensaje });
+                console.log(`  ✅ Enviado a ${numero}`);
+            } catch (err) {
+                console.error(`  ❌ Error enviando a ${numero}:`, err.message);
             }
-        });
+        }
 
+        // Si tenía fecha específica, detener después de enviar
         if (config.fecha) {
-            console.log(`⏳ Esperando el ${config.fecha} a las ${config.hora} para enviar el mensaje...`);
-        } else {
-            console.log('⏳ Esperando la hora programada para enviar mensajes (envío diario)...');
+            console.log('\n✅ Mensaje con fecha específica enviado. Deteniendo bot...');
+            task.stop();
+            setTimeout(() => process.exit(0), 3000);
         }
     });
 
-    client.initialize();
+    if (config.fecha) {
+        console.log(`⏳ Esperando el ${config.fecha} a las ${config.hora} para enviar el mensaje...`);
+    } else {
+        console.log('⏳ Esperando la hora programada para enviar mensajes (envío diario)...');
+    }
 }
 
 main().catch(console.error);
